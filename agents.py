@@ -4,26 +4,30 @@ class MisinformationAgent(Agent):
 
     """
     Each agent occupies one node in a social network and represents one social media user
-    Each agent has a credibility score, a cognitive budget, and an exposure state
+    Each agent has a credibility score, a cognitive capacity, a cognitive budget, and an exposure state
     On each step, exposed agents with pending decisions either verify or mimic
-    If the cognitive budget is enough, the agent verifies and (since the video is false) deos not share
+    If the cognitive budget is enough, the agent verifies and (since the video is false) does not share
     Otherwise the agent uses the credibility-weighted neighbor signal: shares if signal >= mimicry threshold
     Seed agents are placed in the shared state at initialization and skip the verification rule
+
+    Credibility and cognitive capacity are separate attributes:
+    - credibility weights how much an agent's sharing counts toward its neighbors' mimicry signal (how much others trust this agent as a source)
+    - capacity scales the upper bound of the agent's own initial cognitive budget (how able this agent is to pay the verification cost and detect that the video is false)
+    The correlation between the two is controlled at the model level by capacity_cred_corr
+    When capacity_cred_corr = +1, cognitive capacity fully tracks credibility, so this condition serves as the baseline credibility-coupled budget specification.
     """
 
     # Initiate agent
-    def __init__(self, model, credibility, is_hub):
+    def __init__(self, model, credibility, capacity, is_hub):
         super().__init__(model)
 
-        self.credibility = credibility # a number in [0, 1]
+        self.credibility = credibility # a number in [0, 1]; the agent's contribution to neighbors' mimicry signal
+        self.capacity = capacity # a number in [0, 1]; the agent's own initial cognitive budget
         self.is_hub = is_hub # True if agent is in top 20% by degree
 
-        # Credibility-scaled heterogeneous initial budget: uniform on [0, B0 * (0.5 + 0.5 * credibility)]
-        # Credibility plays two roles: it weights an agent's contribution to neighbors' mimicry signal, 
-        # and it scales the upper bound of the agent's own initial cognitive budget. 
-        # With c_H = 0.8 the upper bound is 0.9 * B0; with c_L = 0.2 it is 0.6 * B0
-        # The random component preserves within-class heterogeneity so that budget-insufficient cases arise across a range of verification costs.
-        self.budget = model.random.uniform(0, model.B0 * (0.5 + 0.5 * credibility))
+        # Initial budget depends on capacity, not directly on credibility
+        # capacity_cred_corr controls how closely trust and verification capacity align
+        self.budget = model.random.uniform(0, model.B0 * (0.5 + 0.5 * capacity))
         self.state = "unexposed" # unexposed/exposed/shared/did_not_share
         self.verified = False 
         self.mimicked = False 
@@ -33,8 +37,7 @@ class MisinformationAgent(Agent):
     def decide(self):
         """
         Compute and return the agent's decision based on the current world state
-        First applies the verification rule: if budget is enough, verify; 
-        Otherwise applies the mimicry rule: compute credibility-weighted  share signal
+        First applies the verification rule: if budget is enough, verify; Otherwise applies the mimicry rule: compute credibility-weighted  share signal
         Returns one of: 'verify', 'mimic_share', 'mimic_not_share'
         Note: this only returns a decision; the model applies it later for synchronous update
         """

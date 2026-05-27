@@ -6,12 +6,10 @@ from mesa.datacollection import DataCollector
 from agents import MisinformationAgent
 
 
-
-# Helper function to compute the proportion of agents in the shared state
-# Final share proportion is the primary outcome
+# Helper function to compute the proportion of agents in the shared state; Final share proportion is the primary outcome
 def share_proportion(model):
 
-    shared = sum(1 for a in model.agents if a.state == "shared") # count agents in shared state
+    shared = sum(1 for a in model.agents if a.state == "shared")
 
     return shared / len(model.agents)
 
@@ -24,7 +22,6 @@ def num_shared(model):
 def cumulative_verification_rate(model):
     return sum(1 for a in model.agents if a.verified) / len(model.agents)
 
-
 # Compute cumulative proportion of agents who relied on the mimicry rule
 def cumulative_mimicry_rate(model):
     return sum(1 for a in model.agents if a.mimicked) / len(model.agents)
@@ -33,6 +30,9 @@ def cumulative_mimicry_rate(model):
 def average_budget(model):
     return sum(a.budget for a in model.agents) / len(model.agents)
 
+# Share of agents who were exposed and faced a decision
+def participation_rate(model):
+    return sum(1 for a in model.agents if a.state != "unexposed") / len(model.agents)
 
 # Indicate whether a cascade occurred
 # Cascade = 1 if final share proportion >= cascade threshold, else 0
@@ -44,13 +44,15 @@ def cascade_indicator(model):
         return 0
 
 
-# Misinformation diffusion model
 class MisinformationModel(Model):
 
     """
     The model places one agent at every node of a social network (random or scale-free)
-    Each agent has a cognitive budget, a credibility value, and an exposure state
+    Each agent has a cognitive budget, a credibility value, a cognitive capacity, and an exposure state
     A small set of seed agents start in the shared state and represent the source of one false video
+
+    Credibility and cognitive capacity are separate attributes
+    capacity_cred_corr controls whether trusted agents are also better able to verify false content
 
     One Mesa step processes all exposed agents with pending decisions in parallel
     Each exposed agent verifies if budget is enough; otherwise it applies the mimicry rule
@@ -73,12 +75,14 @@ class MisinformationModel(Model):
         B0=6,
         recovery=0.5,
         num_seeds=5,
-        seed_placement="random",   # "random": uniform draw from all agents; "hubs": draw only from top 20% degree nodes
+        seed_placement="random", # "random": uniform draw from all agents; "hubs": draw only from top 20% degree nodes
         max_steps=200,
         avg_degree=6,
         ba_attachment=3,
         c_H=0.8,
         c_L=0.2,
+        capacity_cred_corr=1.0,   # correlation between cognitive capacity and credibility; +1 = fully coupled (capacity == credibility; baseline model); 
+        # 0 = independent (trust does not signify competence); -1 = anticorrelated (the trusted agents are the least able to verify)
         cascade_threshold=0.25,
         seed=42,
     ):
@@ -87,7 +91,7 @@ class MisinformationModel(Model):
             seed = int(seed)
         super().__init__(rng=seed)
 
-        # Instantiate model parameters
+        # Set model parameters
         self.current_step = 0
         self.running = True
         self.N = int(N)
@@ -104,36 +108,39 @@ class MisinformationModel(Model):
         self.ba_attachment = int(ba_attachment)
         self.c_H = float(c_H)
         self.c_L = float(c_L)
+        self.capacity_cred_corr = float(capacity_cred_corr)
         self.cascade_threshold = float(cascade_threshold)
 
         # Build the social network; both types are undirected
         if self.network_type == "random":
-            p = self.avg_degree / (self.N - 1)   # ER edge probability matched to average degree
+            p = self.avg_degree / (self.N - 1) # ER edge probability matched to average degree
             self.G = nx.erdos_renyi_graph(self.N, p, seed=seed)
         else: # scale_free (Barabási–Albert)
             self.G = nx.barabasi_albert_graph(self.N, self.ba_attachment, seed=seed)
 
-        self.grid = NetworkGrid(self.G) # place agents on graph nodes
+        self.grid = NetworkGrid(self.G)
 
         # Identify hubs as nodes with degree at or above the 80th percentile ; ties at the boundary are all included as hubs
         degrees = dict(self.G.degree())
         threshold = np.percentile(list(degrees.values()), 80)
         hub_nodes = {node for node, d in degrees.items() if d >= threshold}
 
-        # Define datacollector for model level outputs
+        # Collect model level outputs
         self.datacollector = DataCollector(
             model_reporters={
                 "share_proportion": share_proportion,
-                "num_shared": num_shared,
                 "cumulative_verification_rate": cumulative_verification_rate,
                 "cumulative_mimicry_rate": cumulative_mimicry_rate,
                 "average_budget": average_budget,
-                "cascade": cascade_indicator,
+                "participation_rate": participation_rate,
                 "step": lambda m: m.current_step,
             }
         )
 
-        # Place one agent at each network node; assign credibility based on hub status and chosen correlation
+        # Probability that capacity matches credibility
+        p_match = (1.0 + self.capacity_cred_corr) / 2.0
+        p_match = min(1.0, max(0.0, p_match))
+
         for node in self.G.nodes():
             is_hub = node in hub_nodes
 
@@ -143,7 +150,15 @@ class MisinformationModel(Model):
             else:
                 cred = self.c_L if is_hub else self.c_H
 
-            agent = MisinformationAgent(self, cred, is_hub)
+            # Capacity matches or opposes credibility based on p_match
+            cred_is_high = (cred == self.c_H)
+            if self.random.random() < p_match:
+                cap_is_high = cred_is_high         
+            else:
+                cap_is_high = not cred_is_high    
+            capacity = self.c_H if cap_is_high else self.c_L
+
+            agent = MisinformationAgent(self, cred, capacity, is_hub)
             self.grid.place_agent(agent, node)
 
         # Pick num_seeds agents and put them directly in the shared state
@@ -153,8 +168,7 @@ class MisinformationModel(Model):
             if len(hub_agents) >= self.num_seeds:
                 seed_agents = self.random.sample(hub_agents, self.num_seeds)
             else:
-                # Edge case: fewer hubs than requested seeds; take all hubs, fill from non-hubs
-                non_hubs = [a for a in self.agents if a.pos not in hub_nodes]
+                non_hubs = [a for a in self.agents if a.pos not in hub_nodes] # Edge case: fewer hubs than requested seeds
                 seed_agents = list(hub_agents) + self.random.sample(non_hubs, self.num_seeds - len(hub_agents))
         else:  # "random"
             seed_agents = self.random.sample(list(self.agents), self.num_seeds)
@@ -173,8 +187,6 @@ class MisinformationModel(Model):
 
     # get the list of neighboring agents for the given agent
     def get_neighbors(self, agent):
-        """Return a list of neighboring agents based on the network connections"""
-
         return list(self.grid.get_neighbors(agent.pos, include_center=False))
 
 
@@ -183,41 +195,36 @@ class MisinformationModel(Model):
     # Stopping rule: no exposed agents pending, or max_steps reached
     def step(self):
 
-        # Stop immediately if the model has already stopped
         if not self.running:
             return
 
-        # Stop if maximum steps has been reached
         if self.current_step >= self.max_steps:
             self.running = False
             return
 
-        # Snapshot exposed agents with pending decisions at the start of the step
         pending = [a for a in self.agents if a.state == "exposed"]
 
-        # No pending agents = diffusion has stopped
         if not pending:
             self.running = False
             return
 
-        # Each pending agent computes a decision based on the current state of neighbors
-        decisions = [(a, a.decide()) for a in pending]
+        decisions = [(a, a.decide()) for a in pending] 
 
         # Apply all decisions simultaneously
         new_sharers = []
         for a, action in decisions:
 
             if action == "verify":
-                a.budget -= self.verification_cost # deduct cost from budget
+                a.budget -= self.verification_cost
                 a.verified = True
-                a.state = "did_not_share" # video is false, so verifying agents do not share
+                a.state = "did_not_share" 
 
             elif action == "mimic_share":
                 a.mimicked = True
                 a.state = "shared"
                 new_sharers.append(a)
 
-            else: # mimic_not_share
+            else: 
                 a.mimicked = True
                 a.state = "did_not_share"
 
@@ -233,4 +240,4 @@ class MisinformationModel(Model):
 
         self.current_step += 1
 
-        self.datacollector.collect(self) # collect outputs
+        self.datacollector.collect(self)

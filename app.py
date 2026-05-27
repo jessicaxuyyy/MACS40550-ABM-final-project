@@ -97,6 +97,12 @@ model_params = {
         "max": 50,
         "step": 1,
     },
+    "seed_placement": {
+        "type": "Select",
+        "value": "random",
+        "values": ["random", "hubs"],
+        "label": "Seed Placement",
+    },
     "c_H": {
         "type": "SliderFloat",
         "value": 0.8,
@@ -112,6 +118,14 @@ model_params = {
         "min": 0.0,
         "max": 1.0,
         "step": 0.05,
+    },
+    "capacity_cred_corr": {
+        "type": "SliderFloat",
+        "value": 1.0,
+        "label": "Capacity-Credibility Corr (+1 coupled / 0 independent / -1 anti)",
+        "min": -1.0,
+        "max": 1.0,
+        "step": 0.25,
     },
     "avg_degree": {
         "type": "SliderInt",
